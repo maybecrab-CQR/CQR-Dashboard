@@ -164,11 +164,38 @@ def get_json(url, params=None):
     raise ValueError(f"資料來源讀取失敗：{error}")
 
 
+TWSE="https://www.twse.com.tw/"
+# 證交所 2026-11 起把多數報表移到 /rwd/zh/ 新路徑，舊路徑（holidaySchedule、MI_INDEX、fund/T86）連線會逾時。
+# 每個報表依序試：先新路徑、再舊路徑；兩個都失敗才算失敗。
+TWSE_PATHS={"MI_INDEX":("rwd/zh/afterTrading/MI_INDEX","exchangeReport/MI_INDEX"),
+            "FMTQIK":("rwd/zh/afterTrading/FMTQIK","exchangeReport/FMTQIK"),
+            "STOCK_DAY":("rwd/zh/afterTrading/STOCK_DAY","exchangeReport/STOCK_DAY"),
+            "T86":("rwd/zh/fund/T86","fund/T86"),
+            "MI_MARGN":("exchangeReport/MI_MARGN","rwd/zh/marginTrading/MI_MARGN")}
+
+
+def twse_json(report,params):
+    error=None
+    for path in TWSE_PATHS[report]:
+        try:return get_json(TWSE+path,params)
+        except ValueError as exc:error=exc
+    raise error
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def exchange_holidays(year):
-    data=get_json("https://www.twse.com.tw/holidaySchedule/holidaySchedule",
-                  {"response":"json","queryYear":year-1911})
-    if str(data.get("stat","")).lower()!="ok" or not data.get("data"):
+    data=None
+    for url,params in ((TWSE+"rwd/zh/holidaySchedule/holidaySchedule",{"response":"json","date":f"{year}0101"}),
+                       (TWSE+"holidaySchedule/holidaySchedule",{"response":"json","queryYear":year-1911})):
+        try:
+            got=get_json(url,params)
+        except ValueError:
+            continue
+        # 新路徑不帶 date 參數時會回「最新一年」，所以要確認回來的是要求的年份。
+        rows=got.get("data") or []
+        if str(got.get("stat","")).lower()=="ok" and rows and all(str(r[0]).startswith(str(year)) for r in rows):
+            data=got;break
+    if data is None:
         raise ValueError("交易日曆取得失敗")
     holidays=set()
     for row in data["data"]:
@@ -214,7 +241,7 @@ def official_month(code, month):
     report="FMTQIK" if code=="^TWII" else "STOCK_DAY"
     params={"response":"json","date":month}
     if code!="^TWII":params["stockNo"]=code
-    try:data=get_json(f"https://www.twse.com.tw/exchangeReport/{report}",params)
+    try:data=twse_json(report,params)
     except Exception:
         if code=="^TWII":raise
         return otc_month(code,month)
@@ -630,6 +657,48 @@ def quote_record(code,price,reference,stamp,**extra):
     return dict(code=code,price=price,reference=reference,timestamp=stamp,**extra)
 
 
+def tick_size(price):
+    return 0.01 if price<10 else 0.05 if price<50 else 0.1 if price<100 else 0.5 if price<500 else 1.0 if price<1000 else 5.0
+
+
+def limit_prices(reference):
+    """漲跌停價：參考價 ±10% 後依該價位的升降單位取整（漲停往下取、跌停往上取）。"""
+    up=reference*1.1;t=tick_size(up);up=math.floor(up/t+1e-9)*t
+    dn=reference*0.9;t=tick_size(dn);dn=math.ceil(dn/t-1e-9)*t
+    return up,dn
+
+
+def market_breadth(quotes,codes):
+    """普通股名單內，有成交價與參考價的個股：上漲／下跌／平盤／漲停／跌停家數。"""
+    b=dict(up=0,down=0,flat=0,limit_up=0,limit_down=0)
+    for code in codes:
+        q=quotes.get(code) if quotes else None
+        if not q:continue
+        p,r=q["price"],q["reference"]
+        if abs(p-r)<1e-9:b["flat"]+=1
+        elif p>r:b["up"]+=1
+        else:b["down"]+=1
+        hi,lo=limit_prices(r)
+        if p>=hi-1e-6:b["limit_up"]+=1
+        elif p<=lo+1e-6:b["limit_down"]+=1
+    return b
+
+
+BREADTH_STRONG,BREADTH_WEAK=0.60,0.40   # 上漲家數占（上漲＋下跌）的比例：≥60% 偏強、≤40% 偏弱
+
+
+def breadth_card(b,loading=False):
+    moved=b["up"]+b["down"]
+    if loading or not moved:return ("上漲 / 下跌 家數","—","","")
+    share=b["up"]/moved
+    verdict="偏強" if share>=BREADTH_STRONG else "偏弱" if share<=BREADTH_WEAK else "中性"
+    value=(f'<span class="up">{b["up"]:,}</span><span class="breadth-sep">/</span><span class="down">{b["down"]:,}</span>')
+    tip=(f'上漲 {b["up"]:,}（漲停 {b["limit_up"]}）、下跌 {b["down"]:,}（跌停 {b["limit_down"]}）、平盤 {b["flat"]:,}；'
+         f'上漲占漲跌家數 {share:.0%}。≥{BREADTH_STRONG:.0%} 偏強、≤{BREADTH_WEAK:.0%} 偏弱，其餘中性。範圍：普通股名單內有報價的個股。')
+    label=f'上漲 / 下跌 · <span class="{"up" if verdict=="偏強" else "down" if verdict=="偏弱" else "gold"}">{verdict} {share:.0%}</span>'
+    return (label,value,"",tip)
+
+
 def parse_mis(payload):
     result={}
     for r in payload.get("msgArray",[]):
@@ -858,12 +927,13 @@ def parse_close_quotes(data,market,day):
 
 @st.cache_data(ttl=60,show_spinner=False)
 def closing_quotes(day):
-    urls=[("上市","https://www.twse.com.tw/exchangeReport/MI_INDEX",{"date":day.strftime("%Y%m%d"),"type":"ALLBUT0999","response":"json"}),
+    urls=[("上市","MI_INDEX",{"date":day.strftime("%Y%m%d"),"type":"ALLBUT0999","response":"json"}),
           ("上櫃","https://www.tpex.org.tw/www/zh-tw/afterTrading/dailyQuotes",{"date":day.strftime("%Y/%m/%d"),"response":"json"})]
     def read(item):
         market,url,params=item;last=None
+        fetch=(lambda:twse_json(url,params)) if url in TWSE_PATHS else (lambda:get_json(url,params))
         for attempt in range(3):  # 交易所偶發失敗：重試，避免整個市場被靜默漏掉
-            try:return parse_close_quotes(get_json(url,params),market,day),None
+            try:return parse_close_quotes(fetch(),market,day),None
             except Exception as exc:
                 last=exc;clock.sleep(1.5*(attempt+1))
         return {},f"{market}：{last}"
@@ -1140,9 +1210,8 @@ def parse_chip_report(payload,market,kind,day):
 @st.cache_data(ttl=300,show_spinner=False)
 def chip_report(market,kind,day):
     if market=='上市':
-        path='fund/T86' if kind=='institution' else 'exchangeReport/MI_MARGN'
-        url='https://www.twse.com.tw/'+path
         params={'date':day.strftime('%Y%m%d'),'selectType':'ALLBUT0999' if kind=='institution' else 'ALL','response':'json'}
+        return parse_chip_report(twse_json('T86' if kind=='institution' else 'MI_MARGN',params),market,kind,day)
     else:
         url='https://www.tpex.org.tw/www/zh-tw/'+('insti/dailyTrade' if kind=='institution' else 'margin/balance')
         params={'date':day.strftime('%Y/%m/%d'),'response':'json'}
@@ -2272,13 +2341,15 @@ def _dashboard(width,height):
     sector_text='—' if initial_loading else f'{strong_count} / {len(all_sectors)} / {nsectors}'
     ratio='—' if initial_loading else (f"{valid/total:.1%}" if total else "—")
     cards=[("加權指數 · "+escape(asof),price_text,""),("進入板塊排名 / 全市場",rank_text,"gold"),
-           ("強勢 / 有效 / 全族群" if grouping=="產業鏈細分" else "強勢 / 有效 / 全產業",sector_text,""),(escape(effective_label)+" · 排名覆蓋",ratio,"")]
-    kpi_html=lambda items:'<div class="metric-row">'+"".join(f'<div class="metric"><div class="metric-label">{label}</div><div class="metric-value {cls}">{value}</div></div>' for label,value,cls in items)+'</div>'
-    if mobile:st.markdown(kpi_html(cards),unsafe_allow_html=True)   # 手機：2×2
+           ("強勢 / 有效 / 全族群" if grouping=="產業鏈細分" else "強勢 / 有效 / 全產業",sector_text,""),
+           breadth_card(market_breadth(quotes,frozenset(universe.code) if not universe.empty else frozenset()),initial_loading),
+           (escape(effective_label)+" · 排名覆蓋",ratio,"")]
+    kpi_html=lambda items,extra="":f'<div class="metric-row{extra}">'+"".join(f'<div class="metric"{tip}><div class="metric-label">{label}</div><div class="metric-value {cls}">{value}</div></div>' for label,value,cls,*rest in items for tip in [(f' title="{escape(rest[0])}"' if rest else "")])+'</div>'
+    if mobile:st.markdown(kpi_html(cards),unsafe_allow_html=True)   # 手機：兩欄
     else:
         kpi_left,kpi_right=st.columns([.40,.60],gap="medium")
         with kpi_left:st.markdown(kpi_html(cards[:2]),unsafe_allow_html=True)
-        with kpi_right:st.markdown(kpi_html(cards[2:]),unsafe_allow_html=True)
+        with kpi_right:st.markdown(kpi_html(cards[2:]," three"),unsafe_allow_html=True)
     _tick("上方卡片")
     warm_chip_reports()
     left,right=st.columns([.40,.60],gap="medium")
@@ -2515,6 +2586,9 @@ LAYOUT_CSS="""<style>
 .section{align-items:center!important}
 .note-line{height:22px!important;line-height:22px!important;font-size:12px!important;color:#8a8374!important;border-top:1px solid #211e18;margin-top:2px;padding-top:2px}
 @media(max-width:1000px){.metric-row{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
+.metric-row.three{grid-template-columns:repeat(3,minmax(0,1fr))!important}
+@media(max-width:1000px){.metric-row.three{grid-template-columns:repeat(2,minmax(0,1fr))!important}}
+.breadth-sep{color:#6f6a5e;font-size:.8em;margin:0 4px}
 .st-key-pick_head [data-testid="stButtonGroup"]{justify-content:flex-end}
 .st-key-pick_head [data-testid="stButtonGroup"] button{height:34px!important;min-height:34px!important;padding:0 12px!important}
 .st-key-pick_head [data-testid="stButtonGroup"] button p{font-size:15px!important}
